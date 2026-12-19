@@ -16,8 +16,7 @@
 #
 #   supertree(tree_model)
 #
-# For ranger, fit one tree using the entire dataset and supply the
-# original training data:
+# For ranger, fit one tree using the entire dataset:
 #
 #   tree_model <- ranger::ranger(
 #     passed ~ study_hours + prior_gpa,
@@ -25,7 +24,10 @@
 #     num.trees = 1, mtry = 2,
 #     replace = FALSE, sample.fraction = 1
 #   )
-#   supertree(tree_model, data = college_success)
+#   supertree(tree_model)
+#
+# The original training data are looked up by name from the model call.
+# If unavailable, supply them explicitly: supertree(tree_model, data = college_success).
 #
 # Because `passed` is a numeric 0/1 variable, both functions fit
 # a regression tree using squared error. At each terminal node:
@@ -67,8 +69,9 @@
 #   digits  Number of decimal places used for p-hat, SST, SSE, Brier,
 #           and PRE. Default = 2.
 #
-#   data    Original training data (required for ranger; not used for
-#           rpart).
+#   data    Optional original training data for ranger. If omitted,
+#           look up a named dataset from the model call in the caller's
+#           environment. Not used for rpart.
 #
 # An asterisk (*) identifies a terminal node in the tree being shown.
 #
@@ -168,7 +171,7 @@ supertree <- function(model, depth = Inf, digits = 2, data = NULL) {
     full_data_error <- paste0(
       "supertree() requires a ranger tree fitted to the entire dataset. ",
       "Refit with num.trees = 1, replace = FALSE, sample.fraction = 1, ",
-      "then use supertree(model, data = your_training_data)."
+      "then use supertree(model)."
     )
 
     fraction <- fit_call$sample.fraction
@@ -191,13 +194,22 @@ supertree <- function(model, depth = Inf, digits = 2, data = NULL) {
            call. = FALSE)
     }
 
-    if (is.null(data) || !is.data.frame(data)) {
-      stop("For ranger models, supply the original training data: ",
-           "supertree(model, data = your_training_data).", call. = FALSE)
+    # ranger records the data argument in the fitted call but does not
+    # store the original data. Look up a simple dataset name in the
+    # caller's environment; never re-evaluate an arbitrary data expression.
+    # An explicitly supplied dataset always takes precedence.
+    if (is.null(data) && is.symbol(fit_call$data)) {
+      data <- get0(as.character(fit_call$data),
+                   envir = parent.frame(), inherits = TRUE)
     }
 
-    # ranger does not retain the full training data. The caller must pass
-    # the data used for the fit, not a new dataset or a test set.
+    if (!is.data.frame(data)) {
+      stop("Could not retrieve the original training data for this ranger model. ",
+           "Use supertree(model, data = your_training_data).", call. = FALSE)
+    }
+
+    # The dataset, whether retrieved by name or explicitly supplied, must
+    # be the original training data, not a new dataset or a test set.
     response <- model$dependent.variable.name
     if (is.null(response) &&
         is.call(fit_call$formula) &&

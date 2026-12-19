@@ -49,7 +49,8 @@ rg <- suppressWarnings(ranger::ranger(
   num.trees = 1, mtry = 2, replace = FALSE, sample.fraction = 1,
   max.depth = 2, seed = 42, keep.inbag = TRUE
 ))
-output <- capture.output(supertree(rg, data = dat, digits = 6))
+output <- capture.output(supertree(rg, digits = 6))
+stopifnot(identical(output, capture.output(supertree(rg, data = dat, digits = 6))))
 info <- ranger::treeInfo(rg)
 sse <- sum((dat$passed - predict(rg, data = dat)$predictions)^2)
 sst <- sum((dat$passed - mean(dat$passed))^2)
@@ -65,7 +66,8 @@ close_to(read_stat(output, "PRE:"), 1 - sse / sst)
 # At depth 1, calculate statistics independently from the root split.
 left <- dat[[info$splitvarName[1]]] <= info$splitval[1]
 shallow_sse <- sum((dat$passed - ave(dat$passed, left))^2)
-shallow <- capture.output(supertree(rg, depth = 1, digits = 6, data = dat))
+shallow <- capture.output(supertree(rg, depth = 1, digits = 6))
+stopifnot(identical(shallow, capture.output(supertree(rg, depth = 1, digits = 6, data = dat))))
 close_to(read_stat(shallow, "Terminal nodes:"), 2)
 close_to(read_stat(shallow, "SSE:"), shallow_sse)
 close_to(read_stat(shallow, "PRE:"), 1 - shallow_sse / sst)
@@ -99,11 +101,44 @@ forest <- suppressWarnings(ranger::ranger(
   passed ~ study_hours, data = dat, num.trees = 2, seed = 42
 ))
 expect_error(supertree(forest, data = dat), "num.trees = 1")
-expect_error(supertree(rg), "original training data")
+# Data lookup uses the caller's environment, not just the global one.
+local({
+  local_training <- dat
+  local_model <- suppressWarnings(ranger::ranger(
+    passed ~ study_hours + prior_gpa, data = local_training,
+    num.trees = 1, mtry = 2, replace = FALSE, sample.fraction = 1,
+    max.depth = 2, seed = 42
+  ))
+  local_output <- capture.output(supertree(local_model))
+  stopifnot(identical(local_output,
+                      capture.output(supertree(local_model, data = local_training))))
+  rm(local_training)
+  expect_error(supertree(local_model), "original training data")
+  stopifnot(identical(local_output,
+                      capture.output(supertree(local_model, data = dat))))
+})
+
+# Do not repeat arbitrary expressions from a stored model call.
+expression_model <- suppressWarnings(ranger::ranger(
+  passed ~ study_hours + prior_gpa, data = dat[, ],
+  num.trees = 1, mtry = 2, replace = FALSE, sample.fraction = 1,
+  max.depth = 2, seed = 42
+))
+expect_error(supertree(expression_model), "original training data")
+stopifnot(identical(output,
+                    capture.output(supertree(expression_model, data = dat, digits = 6))))
 expect_error(supertree(rg, data = dat[-1, ]), "original training data")
 changed <- dat
 changed$passed <- 1L - changed$passed
 expect_error(supertree(rg, data = changed), "do not match")
+local({
+  original_data <- dat
+  dat <- changed
+  expect_error(supertree(rg), "do not match")
+  # Explicit data overrides the now-changed named object.
+  stopifnot(identical(output, capture.output(supertree(rg, digits = 6,
+                                                       data = original_data))))
+})
 missing <- dat
 missing$study_hours[1] <- NA_real_
 expect_error(supertree(rg, data = missing), "no missing or infinite values")

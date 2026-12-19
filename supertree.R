@@ -1,10 +1,11 @@
 # supertree()
 #
-# Display an rpart regression tree in a format designed to make the
-# connection between decision trees and DATA = MODEL + ERROR explicit.
+# Display an rpart or single-tree ranger regression model in a format
+# designed to make the connection between decision trees and
+# DATA = MODEL + ERROR explicit.
 #
 # supertree() does NOT fit a decision tree. Fit the model first with
-# rpart(), then pass the fitted model to supertree().
+# rpart() or ranger(), then pass the fitted model to supertree().
 #
 # Example:
 #
@@ -15,7 +16,20 @@
 #
 #   supertree(tree_model)
 #
-# Because `passed` is a numeric 0/1 variable, rpart() automatically fits
+# For ranger, fit one tree using the entire dataset:
+#
+#   tree_model <- ranger::ranger(
+#     passed ~ study_hours + prior_gpa,
+#     data = college_success,
+#     num.trees = 1, mtry = 2,
+#     replace = FALSE, sample.fraction = 1
+#   )
+#   supertree(tree_model)
+#
+# The original training data are looked up by name from the model call.
+# If unavailable, supply them explicitly: supertree(tree_model, data = college_success).
+#
+# Because `passed` is a numeric 0/1 variable, both functions fit
 # a regression tree using squared error. At each terminal node:
 #
 #   - p-hat is the mean of the 0/1 outcome in that node and therefore
@@ -24,7 +38,7 @@
 #
 # The MODEL summary reports:
 #
-#   - the number of terminal node
+#   - the number of terminal nodes
 #   - SST, the error from the empty model
 #   - SSE, the error from the tree model
 #   - Brier, the mean squared prediction error (SSE / n)
@@ -44,7 +58,10 @@
 #
 # Arguments:
 #
-#   model   An rpart model fit using the regression ("anova") method.
+#   model   An rpart model fit using the regression ("anova") method,
+#           or a single ranger regression tree fitted without sampling.
+#           For ranger, the response must be numeric 0/1, and predictors
+#           must be quantitative and have no missing values.
 #
 #   depth   Maximum depth of the tree to display. The root split is
 #           depth = 1. The default (Inf) displays the complete tree.
@@ -52,75 +69,243 @@
 #   digits  Number of decimal places used for p-hat, SST, SSE, Brier,
 #           and PRE. Default = 2.
 #
+#   data    Optional original training data for ranger. If omitted,
+#           look up a named dataset from the model call in the caller's
+#           environment. Not used for rpart.
+#
 # An asterisk (*) identifies a terminal node in the tree being shown.
 #
 # NOTE: This version is designed for regression trees with quantitative
 # predictors. Support for categorical splitting variables would require
 # additional handling of rpart's categorical split representation.
 
-supertree <- function(model, depth = Inf, digits = 2) {
-  if (!inherits(model, "rpart")) {
-    stop("supertree() requires a model created by rpart().")
+supertree <- function(model, depth = Inf, digits = 2, data = NULL) {
+  is_ranger <- inherits(model, "ranger")
+
+  if (!inherits(model, "rpart") && !is_ranger) {
+    stop("supertree() requires a model created by rpart() or ranger().")
   }
 
-  if (model$method != "anova") {
+  if (!is_ranger && model$method != "anova") {
     stop(paste0(
       "supertree() currently requires an rpart regression tree ",
       "(method = 'anova')."
     ))
   }
 
-  if (!is.numeric(depth) || length(depth) != 1 || depth < 1) {
+  if (!is.numeric(depth) || length(depth) != 1 || is.na(depth) || depth < 1) {
     stop("depth must be a positive number.")
   }
 
-  frame <- model$frame
-  node_numbers <- as.numeric(row.names(frame))
+  if (!is_ranger) {
+    frame <- model$frame
+    node_numbers <- as.numeric(row.names(frame))
 
-  node_depth <- function(node) {
-    floor(log(node, base = 2))
-  }
-
-  node_info <- function(node) {
-    i <- match(node, node_numbers)
-
-    list(
-      n = frame$n[i],
-      prediction = frame$yval[i],
-      sse = frame$dev[i],
-      leaf = as.character(frame$var[i]) == "<leaf>"
-    )
-  }
-
-  get_split <- function(node) {
-    row_index <- match(node, node_numbers)
-
-    if (as.character(frame$var[row_index]) == "<leaf>") {
-      return(NULL)
+    node_depth <- function(node) {
+      floor(log(node, base = 2))
     }
 
-    internal_before <- which(
-      seq_len(nrow(frame)) < row_index &
-        as.character(frame$var) != "<leaf>"
-    )
+    node_info <- function(node) {
+      i <- match(node, node_numbers)
 
-    start <- 1
+      list(
+        n = frame$n[i],
+        prediction = frame$yval[i],
+        sse = frame$dev[i],
+        leaf = as.character(frame$var[i]) == "<leaf>"
+      )
+    }
 
-    if (length(internal_before) > 0) {
-      for (j in internal_before) {
-        start <- start + 1 +
-          frame$ncompete[j] +
-          frame$nsurrogate[j]
+    get_split <- function(node) {
+      row_index <- match(node, node_numbers)
+
+      if (as.character(frame$var[row_index]) == "<leaf>") {
+        return(NULL)
       }
+
+      internal_before <- which(
+        seq_len(nrow(frame)) < row_index &
+          as.character(frame$var) != "<leaf>"
+      )
+
+      start <- 1
+
+      if (length(internal_before) > 0) {
+        for (j in internal_before) {
+          start <- start + 1 +
+            frame$ncompete[j] +
+            frame$nsurrogate[j]
+        }
+      }
+
+      s <- model$splits[start, , drop = FALSE]
+
+      list(
+        variable = as.character(frame$var[row_index]),
+        index = unname(s[1, "index"]),
+        operator = if (s[1, "ncat"] < 0) "<" else ">="
+      )
     }
 
-    s <- model$splits[start, , drop = FALSE]
+    root_node <- 1
+    get_children <- function(node) c(node * 2, node * 2 + 1)
+    model_formula <- paste(deparse(formula(model)), collapse = " ")
+  } else {
+    if (!isTRUE(model$num.trees == 1)) {
+      stop("supertree() only displays one ranger tree. Fit with num.trees = 1.",
+           call. = FALSE)
+    }
 
-    list(
-      variable = as.character(frame$var[row_index]),
-      index = unname(s[1, "index"]),
-      ncat = unname(s[1, "ncat"])
+    if (!identical(model$treetype, "Regression")) {
+      stop("supertree() requires a ranger regression tree with a numeric 0/1 outcome.",
+           call. = FALSE)
+    }
+
+    if (!requireNamespace("ranger", quietly = TRUE)) {
+      stop("Install the ranger package to display a ranger model.", call. = FALSE)
+    }
+
+    # Check the recorded call, not the values of variables in today's
+    # workspace. Those values might have changed since the model was fit.
+    fit_call <- match.call(definition = ranger::ranger, call = model$call)
+    full_data_error <- paste0(
+      "supertree() requires a ranger tree fitted to the entire dataset. ",
+      "Refit with num.trees = 1, replace = FALSE, sample.fraction = 1, ",
+      "then use supertree(model)."
     )
+
+    fraction <- fit_call$sample.fraction
+    if (!identical(fit_call$replace, FALSE) ||
+        !is.numeric(fraction) || length(fraction) != 1 ||
+        !isTRUE(fraction == 1) ||
+        !is.null(fit_call$inbag) || !is.null(fit_call$case.weights) ||
+        (!is.null(fit_call$holdout) && !identical(fit_call$holdout, FALSE))) {
+      stop(full_data_error, call. = FALSE)
+    }
+
+    if (!is.null(model$inbag.counts) &&
+        (length(model$inbag.counts[[1]]) != model$num.samples ||
+         !isTRUE(all(model$inbag.counts[[1]] == 1)))) {
+      stop(full_data_error, call. = FALSE)
+    }
+
+    if (is.null(model$forest)) {
+      stop("supertree() needs the saved ranger tree. Refit with write.forest = TRUE.",
+           call. = FALSE)
+    }
+
+    # ranger records the data argument in the fitted call but does not
+    # store the original data. Look up a simple dataset name in the
+    # caller's environment; never re-evaluate an arbitrary data expression.
+    # An explicitly supplied dataset always takes precedence.
+    if (is.null(data) && is.symbol(fit_call$data)) {
+      data <- get0(as.character(fit_call$data),
+                   envir = parent.frame(), inherits = TRUE)
+    }
+
+    if (!is.data.frame(data)) {
+      stop("Could not retrieve the original training data for this ranger model. ",
+           "Use supertree(model, data = your_training_data).", call. = FALSE)
+    }
+
+    # The dataset, whether retrieved by name or explicitly supplied, must
+    # be the original training data, not a new dataset or a test set.
+    response <- model$dependent.variable.name
+    if (is.null(response) &&
+        is.call(fit_call$formula) &&
+        identical(fit_call$formula[[1]], as.name("~")) &&
+        is.symbol(fit_call$formula[[2]])) {
+      response <- as.character(fit_call$formula[[2]])
+    }
+    predictors <- model$forest$independent.variable.names
+
+    if (length(response) != 1 || !all(c(response, predictors) %in% names(data)) ||
+        nrow(data) != model$num.samples) {
+      stop("The supplied data must be the original training data, including the outcome and predictors.",
+           call. = FALSE)
+    }
+
+    y <- data[[response]]
+    if (!is.numeric(y) || !is.null(dim(y)) || anyNA(y) ||
+        !all(y %in% c(0, 1))) {
+      stop("supertree() currently requires a numeric 0/1 outcome for ranger models.",
+           call. = FALSE)
+    }
+
+    quantitative <- vapply(data[predictors], function(x) {
+      is.numeric(x) && is.null(dim(x)) && all(is.finite(x))
+    }, logical(1))
+    if (!all(quantitative)) {
+      stop("supertree() currently supports only quantitative ranger predictors with no missing or infinite values.",
+           call. = FALSE)
+    }
+
+    tree <- ranger::treeInfo(model, tree = 1)
+    if (!is.numeric(tree$splitval)) {
+      stop("supertree() currently supports only numeric ranger split rules.",
+           call. = FALSE)
+    }
+
+    # ranger numbers its nodes from 0 and provides explicit child IDs.
+    # Reconstruct each node's statistics from the original observations.
+    root_node <- 0
+    node_numbers <- tree$nodeID
+    depths <- numeric(nrow(tree))
+    nodes <- vector("list", nrow(tree))
+    row_for <- function(node) match(node, node_numbers)
+
+    get_split <- function(node) {
+      i <- row_for(node)
+      list(variable = tree$splitvarName[i],
+           index = tree$splitval[i], operator = "<=")
+    }
+
+    get_children <- function(node) {
+      i <- row_for(node)
+      c(tree$leftChild[i], tree$rightChild[i])
+    }
+
+    collect_nodes <- function(node, observations, level = 0) {
+      i <- row_for(node)
+      outcomes <- y[observations]
+      if (length(outcomes) == 0) {
+        stop("The supplied data do not match the fitted ranger tree.",
+             call. = FALSE)
+      }
+
+      p <- mean(outcomes)
+      depths[i] <<- level
+      nodes[[i]] <<- list(n = length(outcomes), prediction = p,
+                         sse = sum((outcomes - p)^2), leaf = tree$terminal[i])
+
+      # Check the reconstructed leaf predictions against the saved model.
+      # This is a consistency check, not proof that the data are identical.
+      if (tree$terminal[i]) {
+        if (!isTRUE(abs(p - tree$prediction[i]) < 1e-8)) {
+          stop("The supplied data do not match the fitted ranger tree. Use the original training data.",
+               call. = FALSE)
+        }
+        return(invisible(NULL))
+      }
+
+      split <- get_split(node)
+      children <- get_children(node)
+      goes_left <- data[[split$variable]][observations] <= split$index
+      collect_nodes(children[1], observations[goes_left], level + 1)
+      collect_nodes(children[2], observations[!goes_left], level + 1)
+    }
+
+    collect_nodes(root_node, seq_len(nrow(data)))
+
+    node_depth <- function(node) depths[row_for(node)]
+    node_info <- function(node) nodes[[row_for(node)]]
+
+    model_formula <- if (is.call(fit_call$formula) &&
+                         identical(fit_call$formula[[1]], as.name("~"))) {
+      paste(deparse(fit_call$formula), collapse = " ")
+    } else {
+      paste(response, "~", paste(predictors, collapse = " + "))
+    }
   }
 
   fmt_p <- function(x) {
@@ -200,23 +385,14 @@ supertree <- function(model, depth = Inf, digits = 2) {
     }
 
     split <- get_split(node)
-    split_value <- format(split$index, trim = TRUE)
-
-    if (split$ncat < 0) {
-      rule <- paste0(
-        split$variable,
-        " < ",
-        split_value,
-        "?"
-      )
+    # Preserve each package's actual inequality; don't round the
+    # fitted cutoff to the display digits used for proportions/errors.
+    split_value <- if (is_ranger) {
+      format(split$index, trim = TRUE, digits = 15)
     } else {
-      rule <- paste0(
-        split$variable,
-        " >= ",
-        split_value,
-        "?"
-      )
+      format(split$index, trim = TRUE)
     }
+    rule <- paste0(split$variable, " ", split$operator, " ", split_value, "?")
 
     if (is.null(branch)) {
       add_row(rule)
@@ -231,8 +407,9 @@ supertree <- function(model, depth = Inf, digits = 2) {
       )
     }
 
-    left_child <- node * 2
-    right_child <- node * 2 + 1
+    children <- get_children(node)
+    left_child <- children[1]
+    right_child <- children[2]
 
     child_prefix <- if (is.null(branch)) {
       ""
@@ -262,14 +439,9 @@ supertree <- function(model, depth = Inf, digits = 2) {
     }
   }
 
-  build_tree(1)
+  build_tree(root_node)
 
-  model_formula <- paste(
-    deparse(formula(model)),
-    collapse = " "
-  )
-
-  root_n <- node_info(1)$n
+  root_n <- node_info(root_node)$n
 
   cat("\n")
   cat(
@@ -287,21 +459,12 @@ supertree <- function(model, depth = Inf, digits = 2) {
 
   cat("\n* terminal node\n\n")
 
-  shown_nodes <- node_numbers[
-    vapply(
-      node_numbers,
-      node_depth,
-      numeric(1)
-    ) <= depth
-  ]
-
-  endpoint_nodes <- shown_nodes[
-    vapply(
-      shown_nodes,
-      displayed_terminal,
-      logical(1)
-    )
-  ]
+  # The displayed endpoints, including nodes treated as terminal by depth.
+  endpoint_nodes <- vapply(
+    Filter(function(row) row$terminal, rows),
+    function(row) row$node,
+    numeric(1)
+  )
 
   model_sse <- sum(
     vapply(
@@ -311,7 +474,7 @@ supertree <- function(model, depth = Inf, digits = 2) {
     )
   )
 
-  sst <- node_info(1)$sse
+  sst <- node_info(root_node)$sse
   brier <- model_sse / root_n
   pre <- (sst - model_sse) / sst
 

@@ -1,6 +1,7 @@
 # supertree()
 #
-# Display an rpart or single-tree ranger regression model in a format
+# Display a single rpart or ranger regression tree, or summarize a ranger
+# tree ensemble, in a format
 # designed to make the connection between decision trees and
 # DATA = MODEL + ERROR explicit.
 #
@@ -25,6 +26,15 @@
 #     replace = FALSE, sample.fraction = 1
 #   )
 #   supertree(tree_model)
+#
+# For a bagged model or random forest:
+#
+#   supertree(forest_model, digits = 3)
+#
+# The ensemble summary uses the stored OOB predictions to calculate
+# empty-model Brier, OOB Brier, and OOB PRE. Multicategory probability
+# forests use all category residuals; binary outcomes retain the
+# single-indicator convention. No individual tree is displayed.
 #
 # The original training data are looked up by name from the model call.
 # If unavailable, supply them explicitly: supertree(tree_model, data = college_success).
@@ -59,9 +69,9 @@
 # Arguments:
 #
 #   model   An rpart model fit using the regression ("anova") method,
-#           or a single ranger regression tree fitted without sampling.
-#           For ranger, the response must be numeric 0/1, and predictors
-#           must be quantitative and have no missing values.
+#           a single full-data ranger regression tree (numeric 0/1,
+#           quantitative finite predictors), or a ranger ensemble
+#           fitted to a numeric 0/1 outcome or with probability = TRUE.
 #
 #   depth   Maximum depth of the tree to display. The root split is
 #           depth = 1. The default (Inf) displays the complete tree.
@@ -75,9 +85,10 @@
 #
 # An asterisk (*) identifies a terminal node in the tree being shown.
 #
-# NOTE: This version is designed for regression trees with quantitative
-# predictors. Support for categorical splitting variables would require
-# additional handling of rpart's categorical split representation.
+# NOTE: Individual tree displays are designed for regression trees with
+# quantitative predictors. Ensembles need no split reconstruction and
+# can include categorical predictors. All ranger summaries require the
+# exact training rows in their original order.
 
 supertree <- function(model, depth = Inf, digits = 2, data = NULL) {
   is_ranger <- inherits(model, "ranger")
@@ -95,6 +106,188 @@ supertree <- function(model, depth = Inf, digits = 2, data = NULL) {
 
   if (!is.numeric(depth) || length(depth) != 1 || is.na(depth) || depth < 1) {
     stop("depth must be a positive number.")
+  }
+
+  # An ensemble is summarized from its already-averaged OOB predictions.
+  # No individual tree is reconstructed and no new predictions are made.
+  if (is_ranger && isTRUE(model$num.trees > 1)) {
+    if (!model$treetype %in% c("Regression", "Probability estimation")) {
+      stop("For categorical outcomes, fit ranger with probability = TRUE.",
+           call. = FALSE)
+    }
+    if (!requireNamespace("ranger", quietly = TRUE)) {
+      stop("Install the ranger package to summarize a ranger model.", call. = FALSE)
+    }
+    fit_call <- match.call(definition = ranger::ranger, call = model$call)
+    if (!is.null(fit_call$holdout) && !identical(fit_call$holdout, FALSE)) {
+      stop("supertree() does not currently summarize ranger holdout models.",
+           call. = FALSE)
+    }
+
+    # Retrieve the original data by name, without re-evaluating expressions.
+    if (is.null(data) && is.symbol(fit_call$data)) {
+      data <- get0(as.character(fit_call$data),
+                   envir = parent.frame(), inherits = TRUE)
+    }
+    response <- model$dependent.variable.name
+    if (is.null(response) &&
+        is.call(fit_call$formula) &&
+        identical(fit_call$formula[[1]], as.name("~")) &&
+        is.symbol(fit_call$formula[[2]])) {
+      response <- as.character(fit_call$formula[[2]])
+    }
+    if (!is.data.frame(data) || length(response) != 1 ||
+        !response %in% names(data) || nrow(data) != model$num.samples) {
+      stop(paste0(
+        "supertree() needs the original training data, in their original row order. ",
+        "Use supertree(model, data = your_training_data)."
+      ), call. = FALSE)
+    }
+    y <- data[[response]]
+    n <- nrow(data)
+    if (!is.null(dim(y)) || anyNA(y)) {
+      stop("The original outcome must be a vector with no missing values.",
+           call. = FALSE)
+    }
+
+    pred <- model$predictions
+    probability_forest <- identical(model$treetype, "Probability estimation")
+    # OOB predictions can be absent, e.g., if oob.error = FALSE or
+    # sampling uses the full dataset without replacement.
+    no_predictions <- is.null(pred) || length(pred) == 0
+
+    if (probability_forest) {
+      if (!is.factor(y) && !is.character(y)) {
+        stop("A ranger probability forest requires a categorical outcome.",
+             call. = FALSE)
+      }
+      y <- as.character(y)
+      classes <- if (!no_predictions && is.matrix(pred)) colnames(pred) else NULL
+      if (is.null(classes)) {
+        if (!no_predictions) {
+          stop("The ranger OOB predictions must have named category columns.",
+               call. = FALSE)
+        }
+        classes <- sort(unique(y))
+      }
+      if (length(classes) < 2 || anyNA(classes) || anyDuplicated(classes) ||
+          !all(y %in% classes)) {
+        stop("The outcome categories do not match the ranger model's predictions.",
+             call. = FALSE)
+      }
+      # One 0/1 indicator per category, matched by label rather than factor order.
+      observed <- outer(y, classes, FUN = "==") * 1
+      p0 <- colMeans(observed)
+      # Preserve the single-indicator binary convention used in earlier notebooks.
+      scale <- if (length(classes) == 2) 2 else 1
+      empty_errors <- rowSums(sweep(observed, 2, p0, "-")^2) / scale
+      oob_errors <- rep(NA_real_, n)
+
+      if (!no_predictions) {
+        if (!is.numeric(pred) || !is.matrix(pred) || nrow(pred) != n ||
+            ncol(pred) != length(classes)) {
+          stop("The OOB prediction matrix does not match the original training data.",
+               call. = FALSE)
+        }
+        missing <- rowSums(is.na(pred))
+        if (any(missing > 0 & missing < length(classes))) {
+          stop("Some OOB probability vectors have missing categories.", call. = FALSE)
+        }
+        available <- missing == 0
+        p <- pred[available, , drop = FALSE]
+        if (any(!is.finite(p)) || any(p < -1e-8 | p > 1 + 1e-8) ||
+            any(abs(rowSums(p) - 1) > 1e-8)) {
+          stop("The OOB predictions must be valid category probabilities.",
+               call. = FALSE)
+        }
+        oob_errors[available] <-
+          rowSums((observed[available, , drop = FALSE] - p)^2) / scale
+      }
+      multicategory <- length(classes) > 2
+    } else {
+      if (!is.numeric(y) || !all(y %in% c(0, 1))) {
+        stop("supertree() requires a numeric 0/1 outcome for ranger regression models.",
+             call. = FALSE)
+      }
+      empty_errors <- (y - mean(y))^2
+      oob_errors <- rep(NA_real_, n)
+      if (!no_predictions) {
+        if (!is.numeric(pred) || !is.null(dim(pred)) || length(pred) != n) {
+          stop("The OOB predictions do not match the original training data.",
+               call. = FALSE)
+        }
+        available <- !is.na(pred)
+        if (any(!is.finite(pred[available])) ||
+            any(pred[available] < -1e-8 | pred[available] > 1 + 1e-8)) {
+          stop("The OOB predictions must be valid probabilities.", call. = FALSE)
+        }
+        oob_errors[available] <- (y[available] - pred[available])^2
+      }
+      multicategory <- FALSE
+    }
+
+    # Score BOTH models on the same cases. The empty model's predictions
+    # are based on the full training sample, just as in the notebooks.
+    available <- !is.na(oob_errors)
+    n_oob <- sum(available)
+    empty_brier <- if (n_oob > 0) mean(empty_errors[available]) else mean(empty_errors)
+    oob_brier <- if (n_oob > 0) mean(oob_errors[available]) else NA_real_
+    pre <- if (n_oob > 0 && empty_brier > 0) {
+      (empty_brier - oob_brier) / empty_brier
+    } else {
+      NA_real_
+    }
+
+    formula_text <- if (is.call(fit_call$formula) &&
+                        identical(fit_call$formula[[1]], as.name("~"))) {
+      paste(deparse(fit_call$formula), collapse = " ")
+    } else {
+      response
+    }
+    # Ordinary bootstrap ensembles with all predictors available at
+    # every split are bagged trees; use a neutral label for other designs.
+    bootstrap <- is.null(fit_call$replace) || identical(fit_call$replace, TRUE)
+    has_mtry <- length(model$mtry) == 1 && !is.na(model$mtry)
+    has_p <- length(model$num.independent.variables) == 1 &&
+      !is.na(model$num.independent.variables)
+    heading <- "TREE ENSEMBLE"
+    if (has_mtry && has_p) {
+      if (model$mtry < model$num.independent.variables) {
+        heading <- "RANDOM FOREST"
+      } else if (bootstrap && model$mtry == model$num.independent.variables) {
+        heading <- "BAGGED TREES"
+      }
+    }
+    fmt <- function(x) {
+      if (is.na(x)) "Unavailable" else formatC(x, format = "f", digits = digits)
+    }
+    cat("\n", heading, ": ", formula_text, "\n\n", sep = "")
+    cat("n = ", n, "\n", sep = "")
+    cat("Number of trees: ", model$num.trees, "\n", sep = "")
+    if (has_mtry) cat("mtry: ", model$mtry, "\n", sep = "")
+    cat("\nThis model combines predictions from ", model$num.trees,
+        " trees.\nIndividual tree structures are not shown.\n", sep = "")
+    if (is.finite(depth)) cat("The depth argument applies only to single-tree displays.\n")
+    if (n_oob < n) cat("OOB observations: ", n_oob, " of ", n, "\n", sep = "")
+    cat("\nMODEL\n")
+    cat(sprintf("  %-20s %s\n", "Empty model Brier:", fmt(empty_brier)))
+    cat(sprintf("  %-20s %s\n", "OOB Brier:", fmt(oob_brier)))
+    cat(sprintf("  %-20s %s\n", "OOB PRE:", fmt(pre)))
+    if (n_oob == 0) {
+      cat("\nNo OOB predictions are available. Only the full-data empty-model error is shown.\n")
+    } else if (n_oob < n) {
+      cat("\nBoth errors are evaluated on observations with OOB predictions.\n")
+      cat("Empty-model probabilities are based on the full training sample.\n")
+    }
+    if (n_oob > 0 && empty_brier == 0) {
+      cat("\nOOB PRE is undefined because the empty-model Brier score is zero.\n")
+    }
+    if (multicategory && n_oob > 0) {
+      cat("\nNote: For multicategory outcomes, supertree calculates Brier\n")
+      cat("using squared residuals across all outcome categories.\n")
+      cat("ranger's legacy error convention uses only the actual category.\n")
+    }
+    return(invisible(model))
   }
 
   if (!is_ranger) {

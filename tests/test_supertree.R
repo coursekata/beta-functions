@@ -173,6 +173,18 @@ check_multicategory <- function(model, data, output) {
 }
 p_output <- capture.output(supertree(probability_model, digits = 6))
 check_multicategory(probability_model, categorical_data, p_output)
+
+# Notebook packages can mask base R arithmetic helpers. Source the
+# function into an environment that simulates the incompatible outer()
+# seen in CourseKata, and verify the summary is unaffected.
+masked_env <- new.env(parent = globalenv())
+masked_env$outer <- function(x, y) stop("Masked outer() must not be called")
+for (name in c("mean", "rowSums", "colMeans", "sweep")) {
+  masked_env[[name]] <- function(...) stop("Masked arithmetic helper must not be called")
+}
+sys.source("supertree.R", envir = masked_env)
+stopifnot(identical(p_output, capture.output(
+  masked_env$supertree(probability_model, digits = 6))))
 stopifnot(abs(read_stat(p_output, "OOB Brier:") -
               probability_model$prediction.error) > 1e-5)
 stopifnot(identical(p_output, capture.output(

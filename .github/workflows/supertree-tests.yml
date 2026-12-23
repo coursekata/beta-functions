@@ -1,0 +1,32 @@
+name: Supertree tests
+
+on:
+  push:
+    branches: [supertree-oob-summary]
+  pull_request:
+    paths:
+      - 'supertree.R'
+      - 'tests/test_supertree.R'
+      - '.github/workflows/supertree-tests.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          use-public-rspm: true
+      - name: Install R dependencies
+        run: Rscript -e 'install.packages(c("rpart", "ranger", "rsample"))'
+      - name: Download the notebook dataset
+        run: curl --fail --location --retry 2 --output college_success_test.csv https://raw.githubusercontent.com/jimstigler/categorical-outcome-notebooks/515e6bf47ad42a90748a5319e383a3f15e33cc76/data/college_success.csv
+      - name: Run supertree tests
+        env:
+          COLLEGE_SUCCESS_CSV: college_success_test.csv
+        run: Rscript tests/test_supertree.R

@@ -174,6 +174,22 @@ check_multicategory <- function(model, data, output) {
 p_output <- capture.output(supertree(probability_model, digits = 6))
 check_multicategory(probability_model, categorical_data, p_output)
 
+# Ensemble summaries default to three places; single-tree displays retain
+# two, and callers can still explicitly choose a different precision.
+stopifnot(
+  identical(capture.output(supertree(rp)),
+            capture.output(supertree(rp, digits = 2))),
+  identical(capture.output(supertree(rg)),
+            capture.output(supertree(rg, digits = 2))),
+  identical(capture.output(supertree(bagged)),
+            capture.output(supertree(bagged, digits = 3))),
+  identical(capture.output(supertree(probability_model)),
+            capture.output(supertree(probability_model, digits = 3))),
+  !identical(capture.output(supertree(probability_model)),
+             capture.output(supertree(probability_model, digits = 2)))
+)
+
+
 # Notebook packages can mask base R arithmetic helpers. Source the
 # function into an environment that simulates the incompatible outer()
 # seen in CourseKata, and verify the summary is unaffected.

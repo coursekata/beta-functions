@@ -29,7 +29,7 @@
 #
 # For a bagged model or random forest:
 #
-#   supertree(forest_model, digits = 3)
+#   supertree(forest_model)
 #
 # The ensemble summary uses the stored OOB predictions to calculate
 # empty-model Brier, OOB Brier, and OOB PRE. Multicategory probability
@@ -77,7 +77,7 @@
 #           depth = 1. The default (Inf) displays the complete tree.
 #
 #   digits  Number of decimal places used for p-hat, SST, SSE, Brier,
-#           and PRE. Default = 2.
+#           and PRE. Default = 2 for single trees, 3 for ensembles.
 #
 #   data    Optional original training data for ranger. If omitted,
 #           look up a named dataset from the model call in the caller's
@@ -111,6 +111,9 @@ supertree <- function(model, depth = Inf, digits = 2, data = NULL) {
   # An ensemble is summarized from its already-averaged OOB predictions.
   # No individual tree is reconstructed and no new predictions are made.
   if (is_ranger && isTRUE(model$num.trees > 1)) {
+    # Ensembles emphasize error comparisons; preserve the existing
+    # two-place single-tree display and honor explicit digits values.
+    if (missing(digits)) digits <- 3
     if (!model$treetype %in% c("Regression", "Probability estimation")) {
       stop("For categorical outcomes, fit ranger with probability = TRUE.",
            call. = FALSE)

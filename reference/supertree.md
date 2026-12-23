@@ -38,7 +38,7 @@ grade_model <- ranger::ranger(
   probability = TRUE, num.trees = 500, mtry = 1,
   min.node.size = 30, seed = 32
 )
-supertree(grade_model, digits = 3)
+supertree(grade_model)
 ```
 
 The ensemble summary shows the formula, sample size, number of trees,
@@ -51,7 +51,7 @@ It does not display individual tree structures.
 |---|---|
 | `model` | A fitted `rpart` regression tree, a supported single-tree `ranger` regression model, or a `ranger` ensemble fitted for a numeric 0/1 outcome or with `probability = TRUE`. |
 | `depth` | Maximum displayed depth for a single tree. `1` shows the first split; `Inf` (default) shows the whole tree. Does not truncate an ensemble. |
-| `digits` | Number of decimal places in the predictions and error statistics (default: 2). |
+| `digits` | Number of decimal places in the predictions and error statistics (default: 2 for single trees, 3 for ensembles). |
 | `data` | Optional original training data for `ranger`. If omitted, `supertree()` looks up the named dataset from the fitted call in the caller's environment. Not used for `rpart`. |
 
 The YES and NO branches show the number of observations following the actual fitted split rule. An asterisk marks a displayed terminal node. For a numeric 0/1 outcome, p-hat is the mean (the estimated probability of Y = 1), and SSE is the sum of squared errors from that prediction. The model summary shows SST, SSE, Brier score (SSE/n), and PRE. At a limited display depth, predictions and error are recomputed for the displayed terminal nodes without refitting the model.

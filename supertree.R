@@ -178,10 +178,10 @@ supertree <- function(model, depth = Inf, digits = 2, data = NULL) {
       # One 0/1 indicator per category, matched by label rather than factor order.
       # Packages used in notebooks can mask outer(); use base R explicitly.
       observed <- base::outer(y, classes, FUN = "==") * 1
-      p0 <- base::colMeansobserved)
+      p0 <- base::colMeans(observed)
       # Preserve the single-indicator binary convention used in earlier notebooks.
       scale <- if (length(classes) == 2) 2 else 1
-      empty_errors <- base::rowSumsbase::sweepobserved, 2, p0, "-")^2) / scale
+      empty_errors <- base::rowSums(base::sweep(observed, 2, p0, "-")^2) / scale
       oob_errors <- rep(NA_real_, n)
 
       if (!no_predictions) {
@@ -190,19 +190,19 @@ supertree <- function(model, depth = Inf, digits = 2, data = NULL) {
           stop("The OOB prediction matrix does not match the original training data.",
                call. = FALSE)
         }
-        missing <- base::rowSumsis.na(pred))
+        missing <- base::rowSums(is.na(pred))
         if (any(missing > 0 & missing < length(classes))) {
           stop("Some OOB probability vectors have missing categories.", call. = FALSE)
         }
         available <- missing == 0
         p <- pred[available, , drop = FALSE]
         if (any(!is.finite(p)) || any(p < -1e-8 | p > 1 + 1e-8) ||
-            any(abs(base::rowSumsp) - 1) > 1e-8)) {
+            any(abs(base::rowSums(p) - 1) > 1e-8)) {
           stop("The OOB predictions must be valid category probabilities.",
                call. = FALSE)
         }
         oob_errors[available] <-
-          base::rowSums(observed[available, , drop = FALSE] - p)^2) / scale
+          base::rowSums((observed[available, , drop = FALSE] - p)^2) / scale
       }
       multicategory <- length(classes) > 2
     } else {
@@ -210,7 +210,7 @@ supertree <- function(model, depth = Inf, digits = 2, data = NULL) {
         stop("supertree() requires a numeric 0/1 outcome for ranger regression models.",
              call. = FALSE)
       }
-      empty_errors <- (y - base::meany))^2
+      empty_errors <- (y - base::mean(y))^2
       oob_errors <- rep(NA_real_, n)
       if (!no_predictions) {
         if (!is.numeric(pred) || !is.null(dim(pred)) || length(pred) != n) {
@@ -231,8 +231,8 @@ supertree <- function(model, depth = Inf, digits = 2, data = NULL) {
     # are based on the full training sample, just as in the notebooks.
     available <- !is.na(oob_errors)
     n_oob <- sum(available)
-    empty_brier <- if (n_oob > 0) base::meanempty_errors[available]) else base::meanempty_errors)
-    oob_brier <- if (n_oob > 0) base::meanoob_errors[available]) else NA_real_
+    empty_brier <- if (n_oob > 0) base::mean(empty_errors[available]) else base::mean(empty_errors)
+    oob_brier <- if (n_oob > 0) base::mean(oob_errors[available]) else NA_real_
     pre <- if (n_oob > 0 && empty_brier > 0) {
       (empty_brier - oob_brier) / empty_brier
     } else {

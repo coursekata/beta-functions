@@ -1,7 +1,7 @@
 # supertree()
 #
-# Display a single rpart or ranger regression tree, or summarize a ranger
-# tree ensemble, in a format
+# Display a single rpart regression tree or ranger regression/probability
+# tree, or summarize a ranger tree ensemble, in a format
 # designed to make the connection between decision trees and
 # DATA = MODEL + ERROR explicit.
 #
@@ -39,12 +39,12 @@
 # The original training data are looked up by name from the model call.
 # If unavailable, supply them explicitly: supertree(tree_model, data = college_success).
 #
-# Because `passed` is a numeric 0/1 variable, both functions fit
-# a regression tree using squared error. At each terminal node:
-#
-#   - p-hat is the mean of the 0/1 outcome in that node and therefore
-#     is also the proportion of cases with Y = 1.
-#   - SSE is the sum of squared errors within that node
+# For a numeric 0/1 outcome, p-hat is the mean of the outcome in each
+# terminal node. For a ranger probability tree, each category receives
+# its own predicted probability (the proportion in the node).
+# SSE sums squared residuals within each displayed terminal node.
+# Multicategory Brier sums the squared residuals across all categories;
+# for two categories we retain the single-indicator binary convention.
 #
 # The MODEL summary reports:
 #
@@ -69,15 +69,16 @@
 # Arguments:
 #
 #   model   An rpart model fit using the regression ("anova") method,
-#           a single full-data ranger regression tree (numeric 0/1,
-#           quantitative finite predictors), or a ranger ensemble
+#           a single full-data ranger regression (numeric 0/1) or
+#           probability tree with quantitative finite predictors, or a ranger ensemble
 #           fitted to a numeric 0/1 outcome or with probability = TRUE.
 #
 #   depth   Maximum depth of the tree to display. The root split is
 #           depth = 1. The default (Inf) displays the complete tree.
 #
 #   digits  Number of decimal places used for p-hat, SST, SSE, Brier,
-#           and PRE. Default = 2 for single trees, 3 for ensembles.
+#           and PRE. Default = 2 for single trees (3 for the Brier and
+#           PRE of probability trees), 3 for ensembles.
 #
 #   data    Optional original training data for ranger. If omitted,
 #           look up a named dataset from the model call in the caller's
@@ -85,13 +86,14 @@
 #
 # An asterisk (*) identifies a terminal node in the tree being shown.
 #
-# NOTE: Individual tree displays are designed for regression trees with
-# quantitative predictors. Ensembles need no split reconstruction and
+# NOTE: Individual ranger tree displays require quantitative predictors. Ensembles need no split reconstruction and
 # can include categorical predictors. All ranger summaries require the
 # exact training rows in their original order.
 
 supertree <- function(model, depth = Inf, digits = 2, data = NULL) {
   is_ranger <- inherits(model, "ranger")
+  probability_tree <- FALSE
+  score_digits <- digits
 
   if (!inherits(model, "rpart") && !is_ranger) {
     stop("supertree() requires a model created by rpart() or ranger().")
@@ -353,10 +355,12 @@ supertree <- function(model, depth = Inf, digits = 2, data = NULL) {
            call. = FALSE)
     }
 
-    if (!identical(model$treetype, "Regression")) {
-      stop("supertree() requires a ranger regression tree with a numeric 0/1 outcome.",
+    probability_tree <- identical(model$treetype, "Probability estimation")
+    if (!identical(model$treetype, "Regression") && !probability_tree) {
+      stop("For categorical outcomes, fit ranger with probability = TRUE.",
            call. = FALSE)
     }
+    if (probability_tree && missing(digits)) score_digits <- 3
 
     if (!requireNamespace("ranger", quietly = TRUE)) {
       stop("Install the ranger package to display a ranger model.", call. = FALSE)
@@ -423,9 +427,17 @@ supertree <- function(model, depth = Inf, digits = 2, data = NULL) {
     }
 
     y <- data[[response]]
-    if (!is.numeric(y) || !is.null(dim(y)) || anyNA(y) ||
-        !all(y %in% c(0, 1))) {
-      stop("supertree() currently requires a numeric 0/1 outcome for ranger models.",
+    if (!is.null(dim(y)) || anyNA(y)) {
+      stop("The original outcome must be a vector with no missing values.",
+           call. = FALSE)
+    }
+    if (probability_tree) {
+      if (!is.factor(y) && !is.character(y)) {
+        stop("A ranger probability tree requires a categorical outcome.",
+             call. = FALSE)
+      }
+    } else if (!is.numeric(y) || !all(y %in% c(0, 1))) {
+      stop("supertree() requires a numeric 0/1 outcome for ranger regression trees.",
            call. = FALSE)
     }
 
@@ -441,6 +453,28 @@ supertree <- function(model, depth = Inf, digits = 2, data = NULL) {
     if (!is.numeric(tree$splitval)) {
       stop("supertree() currently supports only numeric ranger split rules.",
            call. = FALSE)
+    }
+
+    # Probability trees store a probability vector, rather than a single
+    # numerical prediction, at each leaf. Obtain the saved tree's fitted
+    # probabilities once, to check our reconstruction against the model.
+    # These are in-sample predictions, not OOB predictions.
+    if (probability_tree) {
+      fitted_prob <- stats::predict(model, data = data)$predictions
+      classes <- colnames(fitted_prob)
+      if (!is.numeric(fitted_prob) || !is.matrix(fitted_prob) ||
+          nrow(fitted_prob) != nrow(data) || length(classes) < 2 ||
+          anyNA(classes) || anyDuplicated(classes) ||
+          !all(as.character(y) %in% classes) ||
+          any(!is.finite(fitted_prob)) ||
+          any(fitted_prob < -1e-8 | fitted_prob > 1 + 1e-8) ||
+          any(abs(base::rowSums(fitted_prob) - 1) > 1e-8)) {
+        stop("The outcome categories or probabilities do not match the fitted ranger tree.",
+             call. = FALSE)
+      }
+      observed <- base::outer(as.character(y), classes, FUN = "==") * 1
+      colnames(observed) <- classes
+      scale <- if (length(classes) == 2) 2 else 1
     }
 
     # ranger numbers its nodes from 0 and provides explicit child IDs.
@@ -470,15 +504,28 @@ supertree <- function(model, depth = Inf, digits = 2, data = NULL) {
              call. = FALSE)
       }
 
-      p <- mean(outcomes)
+      if (probability_tree) {
+        indicators <- observed[observations, , drop = FALSE]
+        p <- base::colMeans(indicators)
+        sse <- sum(base::sweep(indicators, 2, p, "-")^2) / scale
+      } else {
+        p <- mean(outcomes)
+        sse <- sum((outcomes - p)^2)
+      }
       depths[i] <<- level
       nodes[[i]] <<- list(n = length(outcomes), prediction = p,
-                         sse = sum((outcomes - p)^2), leaf = tree$terminal[i])
+                         sse = sse, leaf = tree$terminal[i])
 
       # Check the reconstructed leaf predictions against the saved model.
       # This is a consistency check, not proof that the data are identical.
       if (tree$terminal[i]) {
-        if (!isTRUE(abs(p - tree$prediction[i]) < 1e-8)) {
+        matches <- if (probability_tree) {
+          all(abs(base::sweep(fitted_prob[observations, , drop = FALSE],
+                              2, p, "-")) < 1e-8)
+        } else {
+          isTRUE(abs(p - tree$prediction[i]) < 1e-8)
+        }
+        if (!isTRUE(matches)) {
           stop("The supplied data do not match the fitted ranger tree. Use the original training data.",
                call. = FALSE)
         }
@@ -513,8 +560,12 @@ supertree <- function(model, depth = Inf, digits = 2, data = NULL) {
     formatC(x, format = "f", digits = digits)
   }
 
+  fmt_score <- function(x) {
+    formatC(x, format = "f", digits = score_digits)
+  }
+
   fmt_pre <- function(x) {
-    sub("^0", "", formatC(x, format = "f", digits = digits))
+    sub("^0", "", fmt_score(x))
   }
 
   displayed_terminal <- function(node) {
@@ -560,6 +611,24 @@ supertree <- function(model, depth = Inf, digits = 2, data = NULL) {
     }
 
     if (displayed_terminal(node)) {
+
+      if (probability_tree) {
+        # Display one probability per category on separate, aligned lines.
+        # Record each terminal node exactly once for the model SSE.
+        heading <- if (is.null(branch)) "Predicted probabilities:" else
+          sub(" → $", "", branch_text)
+        add_row(paste0(prefix, connector, heading),
+                node = node, terminal = TRUE)
+        detail_prefix <- paste0(prefix,
+          if (is.null(branch)) "" else if (is_last) "    " else "│   ")
+        labels <- format(paste0(names(info$prediction), ":"), justify = "left")
+        for (j in seq_along(info$prediction)) {
+          add_row(paste0(detail_prefix, labels[j], " ",
+                         fmt_p(info$prediction[j])))
+        }
+        add_row(paste0(detail_prefix, "SSE = ", fmt_error(info$sse), "  *"))
+        return(invisible(NULL))
+      }
 
       terminal_text <- paste0(
         prefix,
@@ -694,7 +763,7 @@ supertree <- function(model, depth = Inf, digits = 2, data = NULL) {
   cat(sprintf(
     "  %-17s %s\n",
     "Brier:",
-    fmt_error(brier)
+    fmt_score(brier)
   ))
   cat(sprintf(
     "  %-17s %s\n",
